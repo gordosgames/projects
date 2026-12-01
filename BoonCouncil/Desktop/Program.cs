@@ -1,23 +1,34 @@
-using Microsoft.Win32;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.RegularExpressions;
-ApplicationConfiguration.Initialize();
-Application.Run(new Council());
-class Council : Form {
- readonly Label status=new(){AutoSize=true};
- readonly ListBox choices=new(){Width=500,Height=120};
- readonly Label timer=new(){AutoSize=true};
- readonly System.Windows.Forms.Timer tick=new(){Interval=1000};
- int remaining; int[] votes=new int[3];
- public Council(){
- Text="Boon Council - diagnostic preview"; Width=600; Height=500;
- var p=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,Padding=new Padding(15),AutoScroll=true}; Controls.Add(p);
- void Button(string name,Action action){var b=new Button{Text=name,AutoSize=true};b.Click+=(s,e)=>{try{action();}catch(Exception ex){status.Text=ex.Message;}};p.Controls.Add(b);}
- p.Controls.Add(new Label{Text="Diagnostic preview: no live game or Twitch connection",AutoSize=true});
- Button("Detect Steam games",Detect);p.Controls.Add(status);
- Button("Start simulated vote",()=>{votes=new int[3];remaining=30;choices.Items.Clear();choices.Items.AddRange(new object[]{"Example boon 1","Example boon 2","Example boon 3"});timer.Text="30 seconds";tick.Start();});
- p.Controls.Add(choices);Button("Cast test vote",()=>{if(remaining>0&&choices.SelectedIndex>=0)votes[choices.SelectedIndex]++;});p.Controls.Add(timer);
- tick.Tick+=(s,e)=>{if(--remaining<=0){tick.Stop();var tied=Enumerable.Range(0,3).Where(i=>votes[i]==votes.Max()).ToArray();timer.Text="Simulated winner: "+(tied[Random.Shared.Next(tied.Length)]+1);}else timer.Text=remaining+" seconds";};
- Detect();
- }
+using Microsoft.Win32;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Net.Security;
+ApplicationConfiguration.Initialize();Application.Run(new Council());
+class Council:Form{
+ const string Client="5p1op4aeiwn3s9v876urpy8iklwpdn";
+ readonly TextBox backend=new(){Text="https://",Width=450},key=new(){UseSystemPasswordChar=true,Width=450};
+ readonly Label status=new(){AutoSize=true},auth=new(){AutoSize=true};
+ readonly TextBox log=new(){Multiline=true,ReadOnly=true,Width=520,Height=200,ScrollBars=ScrollBars.Vertical};
+ readonly string folder=@"C:\BoonCouncil\exchange";
+ readonly HttpClient oauth=new();
+ string? token,login,active; CancellationTokenSource? run;
+ readonly HashSet<string> seen=new();
+ public Council(){Text="Boon Council - experimental";Width=620;Height=700;var p=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(15)};Controls.Add(p);
+ void Button(string name,Func<Task> a){var b=new Button{Text=name,AutoSize=true};b.Click+=async(s,e)=>{b.Enabled=false;try{await a();}catch(Exception ex){Log(ex.Message);}finally{b.Enabled=true;}};p.Controls.Add(b);}
+ Button("Detect Steam games",()=>{Detect();return Task.CompletedTask;});p.Controls.Add(status);
+ Button("Connect Twitch",Connect);p.Controls.Add(auth);
+ p.Controls.Add(new Label{Text="Hosted HTTPS backend",AutoSize=true});p.Controls.Add(backend);p.Controls.Add(new Label{Text="Bridge key",AutoSize=true});p.Controls.Add(key);
+ Button("Stage game adapters",()=>{Directory.CreateDirectory(folder);var dest=Path.Combine(Path.GetDirectoryName(folder)!,"mods");Directory.CreateDirectory(dest);foreach(var f in Directory.GetFiles(Path.Combine(AppContext.BaseDirectory,"mods"),"*.lua"))File.Copy(f,Path.Combine(dest,Path.GetFileName(f)),true);Log("Staged at "+dest+"; manual import required.");return Task.CompletedTask;});
+ Button("Start live bridge",()=>{Start();return Task.CompletedTask;});Button("Stop",()=>{run?.Cancel();Log("Stopped");return Task.CompletedTask;});p.Controls.Add(log);FormClosing+=(s,e)=>run?.Cancel();Detect();}
+ void Log(string s){if(IsDisposed)return;if(InvokeRequired){BeginInvoke(new Action(()=>Log(s)));return;}log.AppendText(DateTime.Now.ToString("HH:mm:ss")+" "+s+Environment.NewLine);}
  void Detect(){var root=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam","SteamPath",null)?.ToString()??@"C:\Program Files (x86)\Steam";var libs=new HashSet<string>{root};var vdf=Path.Combine(root,"steamapps","libraryfolders.vdf");if(File.Exists(vdf))foreach(Match m in Regex.Matches(File.ReadAllText(vdf),"\"path\"\\s+\"([^\"]+)\""))libs.Add(m.Groups[1].Value.Replace("\\\\","\\"));var found=new List<string>();foreach(var l in libs)foreach(var id in new[]{"1145360","1145350"}){var f=Path.Combine(l,"steamapps",$"appmanifest_{id}.acf");if(!File.Exists(f))continue;var m=Regex.Match(File.ReadAllText(f),"\"installdir\"\\s+\"([^\"]+)\"");if(m.Success)found.Add(Path.Combine(l,"steamapps","common",m.Groups[1].Value));}status.Text=found.Count==0?"No Steam installations detected":string.Join(Environment.NewLine,found);}
+ async Task<JsonElement> Post(string url,Dictionary<string,string> data){using var r=await oauth.PostAsync(url,new FormUrlEncodedContent(data));return JsonSerializer.Deserialize<JsonElement>(await r.Content.ReadAsStringAsync());}
+ async Task Connect(){var d=await Post("https://id.twitch.tv/oauth2/device",new(){{"client_id",Client},{"scopes","chat:read"}});var code=d.GetProperty("device_code").GetString()!;auth.Text="Enter code "+d.GetProperty("user_code").GetString();Process.Start(new ProcessStartInfo(d.GetProperty("verification_uri").GetString()!){UseShellExecute=true});var interval=d.GetProperty("interval").GetInt32();var deadline=DateTime.UtcNow.AddSeconds(d.GetProperty("expires_in").GetInt32());while(DateTime.UtcNow<deadline){await Task.Delay(interval*1000);var t=await Post("https://id.twitch.tv/oauth2/token",new(){{"client_id",Client},{"device_code",code},{"grant_type","urn:ietf:params:oauth:grant-type:device_code"},{"scopes","chat:read"}});if(t.TryGetProperty("access_token",out var a)){token=a.GetString();using var req=new HttpRequestMessage(HttpMethod.Get,"https://id.twitch.tv/oauth2/validate");req.Headers.Authorization=new("OAuth",token);using var response=await oauth.SendAsync(req);response.EnsureSuccessStatusCode();var v=await response.Content.ReadFromJsonAsync<JsonElement>();login=v.GetProperty("login").GetString();auth.Text="Connected: "+login;return;}if(t.TryGetProperty("message",out var m)&&m.GetString()=="slow_down")interval+=5;}auth.Text="Authorization expired";}
+ void Start(){if(run!=null&&!run.IsCancellationRequested)return;if(!Uri.TryCreate(backend.Text,UriKind.Absolute,out var uri)||uri.Scheme!="https"||key.Text.Length<32)throw new Exception("HTTPS backend and 32+ character key required");Directory.CreateDirectory(folder);var h=new HttpClient{BaseAddress=uri,Timeout=TimeSpan.FromSeconds(8)};h.DefaultRequestHeaders.Add("X-Bridge-Key",key.Text);run=new();var ct=run.Token;_ = BridgeLoop(h,ct);if(token!=null&&login!=null)_=ChatLoop(h,token,login,ct);Log("Bridge started");}
+ async Task<JsonElement> Call(HttpClient h,string path,object? body,CancellationToken ct){using var r=body==null?await h.GetAsync(path,ct):await h.PostAsJsonAsync(path,body,ct);r.EnsureSuccessStatusCode();return await r.Content.ReadFromJsonAsync<JsonElement>(cancellationToken:ct);}
+ JsonElement? Read(string name){try{return JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(folder,name)));}catch{return null;}}
+ async Task BridgeLoop(HttpClient h,CancellationToken ct){while(!ct.IsCancellationRequested){try{var e=Read("encounter.json");if(e is JsonElement x){var id=x.GetProperty("id").GetString()!;if(!seen.Contains(id)){await Call(h,"/bridge/open",x,ct);seen.Add(id);active=id;Log("Opened "+id);}}if(active!=null){var a=Read("ack.json");if(a is JsonElement ack&&ack.GetProperty("id").GetString()==active){await Call(h,"/bridge/finish",ack,ct);active=null;}else{var p=await Call(h,"/bridge/state",null,ct);if(p.ValueKind==JsonValueKind.Object&&p.GetProperty("id").GetString()==active&&p.GetProperty("status").GetString()=="closed"){var file=Path.Combine(folder,"result.json");File.WriteAllText(file+".tmp",JsonSerializer.Serialize(new{id=active,choice=p.GetProperty("winner").GetInt32()}));File.Move(file+".tmp",file,true);}}}}catch(Exception ex)when(!ct.IsCancellationRequested){Log(ex.Message);}try{await Task.Delay(500,ct);}catch{break;}}}
+ async Task ChatLoop(HttpClient h,string t,string n,CancellationToken ct){while(!ct.IsCancellationRequested){try{using var tcp=new TcpClient();await tcp.ConnectAsync("irc.chat.twitch.tv",6697,ct);using var ssl=new SslStream(tcp.GetStream());await ssl.AuthenticateAsClientAsync("irc.chat.twitch.tv");using var r=new StreamReader(ssl);using var w=new StreamWriter(ssl){AutoFlush=true,NewLine="\r\n"};await w.WriteLineAsync("PASS oauth:"+t);await w.WriteLineAsync("NICK "+n);await w.WriteLineAsync("CAP REQ :twitch.tv/tags twitch.tv/commands");await w.WriteLineAsync("JOIN #"+n);while(!ct.IsCancellationRequested){var line=await r.ReadLineAsync(ct);if(line==null)break;if(line.StartsWith("PING")){await w.WriteLineAsync("PONG"+line[4..]);continue;}var m=Regex.Match(line,@" PRIVMSG #[^ ]+ :!vote ([1-9]|10)$");var u=Regex.Match(line,@"(?:^@|;)user-id=(\d+)(?:;| )");if(m.Success&&u.Success&&active is string id){try{await Call(h,"/bridge/chatvote",new{id,choice=int.Parse(m.Groups[1].Value)-1,user=u.Groups[1].Value},ct);}catch(HttpRequestException){}}}}catch(Exception ex)when(!ct.IsCancellationRequested){Log("Chat: "+ex.Message);}try{await Task.Delay(3000,ct);}catch{break;}}}
 }
