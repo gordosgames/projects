@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'BoonCouncil/**'
+      - '.github/workflows/windows.yml'
 permissions:
   contents: read
 jobs:
@@ -18,8 +19,11 @@ jobs:
         run: dotnet publish BoonCouncil/Desktop/Desktop.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/desktop
       - name: Publish backend
         run: dotnet publish BoonCouncil/Server/Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/server
-      - name: Bundle game adapters
-        run: Copy-Item BoonCouncil/mods dist/desktop/mods -Recurse
+      - name: Bundle adapters and extension
+        run: |
+          Copy-Item BoonCouncil/mods dist/desktop/mods -Recurse
+          Copy-Item BoonCouncil/extension dist/extension -Recurse
+          if (!(Test-Path dist/desktop/BoonCouncil.exe)) { throw "Desktop executable missing" }
       - uses: actions/upload-artifact@v4
         with:
           name: BoonCouncil-Windows-Experimental
