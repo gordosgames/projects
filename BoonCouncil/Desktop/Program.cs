@@ -15,7 +15,7 @@ class Council:Form{
  readonly HttpClient oauth=new();
  string? token,login,active; CancellationTokenSource? run;
  readonly HashSet<string> seen=new();
- public Council(){Text="Boon Council v0.7.3 - Twitch chat voting";Width=620;Height=950;var p=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(15)};Controls.Add(p);
+ public Council(){Text="Boon Council v0.8 - Stream overlay";Width=620;Height=950;var p=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(15)};Controls.Add(p);
  void Button(string name,Func<Task> a){var b=new Button{Text=name,AutoSize=true};b.Click+=async(s,e)=>{b.Enabled=false;try{await a();}catch(Exception ex){Log(ex.Message);}finally{b.Enabled=true;}};p.Controls.Add(b);}
  Button("Detect Steam games",()=>{Detect();return Task.CompletedTask;});p.Controls.Add(status);
  Button("Connect Twitch",Connect);p.Controls.Add(auth);
@@ -23,12 +23,14 @@ class Council:Form{
  Button("Stage game adapters",()=>{Directory.CreateDirectory(folder);var dest=Path.Combine(Path.GetDirectoryName(folder)!,"mods");Directory.CreateDirectory(dest);foreach(var f in Directory.GetFiles(Path.Combine(AppContext.BaseDirectory,"mods"),"*.lua"))File.Copy(f,Path.Combine(dest,Path.GetFileName(f)),true);Log("Staged at "+dest+"; manual import required.");return Task.CompletedTask;});
  Button("Launch Hades I with diagnostics",()=>{LaunchProbe();return Task.CompletedTask;});
  Button("Start Twitch chat voting",()=>{StartVoting();return Task.CompletedTask;});
+ Button("Start OBS overlay",()=>{StartOverlay();return Task.CompletedTask;});
+ Button("Copy OBS URL",()=>{Clipboard.SetText("http://127.0.0.1:17843/");Log("OBS URL copied");return Task.CompletedTask;});
  Button("Cancel current vote",()=>{CancelVote();return Task.CompletedTask;});
  p.Controls.Add(new Label{Text="Vote duration (seconds)",AutoSize=true});p.Controls.Add(duration);p.Controls.Add(voteStatus);
  Button("Send test winner",()=>{SendWinner();return Task.CompletedTask;});
  Button("Start local bridge",()=>{StartLocal();return Task.CompletedTask;});
  Button("Simulate boon encounter",()=>{if(!localMode)throw new Exception("Start local bridge first");ShowLocal(JsonSerializer.SerializeToElement(new{id="simulation-"+Guid.NewGuid(),choices=new[]{new{name="Divine Dash"},new{name="Thunder Flourish"},new{name="Heartbreak Strike"}}}),true);return Task.CompletedTask;});
- Button("Start live bridge",()=>{Start();return Task.CompletedTask;});Button("Stop",()=>{StopVoting();run?.Cancel();localMode=false;localId=null;Log("Stopped");return Task.CompletedTask;});p.Controls.Add(log);FormClosing+=(s,e)=>{StopVoting();run?.Cancel();};Detect();}
+ Button("Start live bridge",()=>{Start();return Task.CompletedTask;});Button("Stop",()=>{StopVoting();run?.Cancel();localMode=false;localId=null;Log("Stopped");return Task.CompletedTask;});p.Controls.Add(log);FormClosing+=(s,e)=>{StopVoting();overlay?.Close();run?.Cancel();};Detect();}
  void Log(string s){if(IsDisposed)return;if(InvokeRequired){BeginInvoke(new Action(()=>Log(s)));return;}log.AppendText(DateTime.Now.ToString("HH:mm:ss")+" "+s+Environment.NewLine);}
  void Detect(){var root=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam","SteamPath",null)?.ToString()??@"C:\Program Files (x86)\Steam";var libs=new HashSet<string>{root};var vdf=Path.Combine(root,"steamapps","libraryfolders.vdf");if(File.Exists(vdf))foreach(Match m in Regex.Matches(File.ReadAllText(vdf),"\"path\"\\s+\"([^\"]+)\""))libs.Add(m.Groups[1].Value.Replace("\\\\","\\"));var found=new List<string>();foreach(var l in libs)foreach(var id in new[]{"1145360","1145350"}){var f=Path.Combine(l,"steamapps",$"appmanifest_{id}.acf");if(!File.Exists(f))continue;var m=Regex.Match(File.ReadAllText(f),"\"installdir\"\\s+\"([^\"]+)\"");if(m.Success)found.Add(Path.Combine(l,"steamapps","common",m.Groups[1].Value));}status.Text=found.Count==0?"No Steam installations detected":string.Join(Environment.NewLine,found);}
  async Task<JsonElement> Post(string url,Dictionary<string,string> data){using var r=await oauth.PostAsync(url,new FormUrlEncodedContent(data));return JsonSerializer.Deserialize<JsonElement>(await r.Content.ReadAsStringAsync());}
@@ -38,18 +40,66 @@ class Council:Form{
  string? probeDirectory, encounterId;
  readonly SortedDictionary<int,string> options=new();
  bool ready;
- void ProbeMessage(string line){if(line.Contains("BoonCouncil: IGNORED_STALE_COMMAND"))return;Log(line);var at=line.IndexOf("BoonCouncil: ");if(at<0)return;var parts=line[(at+13)..].Split('|');if(parts.Length<2)return;BeginInvoke(new Action(()=>{switch(parts[0]){case "BEGIN":CancelVote();encounterId=parts[1];options.Clear();ready=false;break;case "OPTION":if(parts.Length==5&&parts[1]==encounterId&&int.TryParse(parts[2],out int n))options[n]=parts[3]+" ("+parts[4]+")";break;case "READY":if(parts[1]==encounterId){ready=true;Log("Real choices ready. Click Send test winner.");OpenVote();}break;case "REJECT":break;case "CLOSED":case "APPLIED":if(parts[1]==encounterId){ready=false;CancelVote();}break;}}));}
+ void ProbeMessage(string line){if(line.Contains("BoonCouncil: IGNORED_STALE_COMMAND"))return;Log(line);var at=line.IndexOf("BoonCouncil: ");if(at<0)return;var parts=line[(at+13)..].Split('|');if(parts.Length<2)return;BeginInvoke(new Action(()=>{switch(parts[0]){case "BEGIN":CancelVote();encounterId=parts[1];options.Clear();traits.Clear();ready=false;break;case "OPTION":if(parts.Length==5&&parts[1]==encounterId&&int.TryParse(parts[2],out int n)){traits[n]=parts[3];options[n]=BoonName(parts[3])+" ("+parts[4]+")";}break;case "READY":if(parts[1]==encounterId){ready=true;Log("Real choices ready. Click Send test winner.");OpenVote();}break;case "REJECT":break;case "CLOSED":case "APPLIED":if(parts[1]==encounterId){ready=false;CancelVote();}break;}}));}
  readonly NumericUpDown duration=new(){Minimum=10,Maximum=120,Value=30};
  readonly Label voteStatus=new(){AutoSize=true,MaximumSize=new Size(520,0)};
  readonly Dictionary<string,int> ballots=new();
  readonly System.Windows.Forms.Timer voteTimer=new(){Interval=250};
  CancellationTokenSource? chatRun;
  bool chatJoined; string? voteId; DateTime deadline;
+ readonly Dictionary<int,string> traits=new();
+ static readonly Dictionary<string,(string name,string description)> catalog=new(){
+ ["DemeterWeaponTrait"]=("Frost Strike","Attack deals more damage and inflicts Chill."),
+ ["DemeterSecondaryTrait"]=("Frost Flourish","Special deals more damage and inflicts Chill."),
+ ["DemeterRangedTrait"]=("Crystal Beam","Cast fires a crystal beam."),
+ ["DemeterRushTrait"]=("Mistral Dash","Dash creates a gust that inflicts Chill."),
+ ["ZeusWeaponTrait"]=("Lightning Strike","Attack emits chain lightning."),
+ ["ZeusSecondaryTrait"]=("Thunder Flourish","Special causes lightning bolts."),
+ ["ZeusRangedTrait"]=("Electric Shot","Cast fires chain lightning."),
+ ["ZeusRushTrait"]=("Thunder Dash","Dash causes lightning bolts."),
+ ["PoseidonWeaponTrait"]=("Tempest Strike","Attack knocks foes away."),
+ ["PoseidonSecondaryTrait"]=("Tempest Flourish","Special knocks foes away."),
+ ["PoseidonRangedTrait"]=("Flood Shot","Cast damages and knocks foes away."),
+ ["PoseidonRushTrait"]=("Tidal Dash","Dash damages and knocks foes away."),
+ ["AthenaWeaponTrait"]=("Divine Strike","Attack deals more damage and can Deflect."),
+ ["AthenaSecondaryTrait"]=("Divine Flourish","Special deals more damage and can Deflect."),
+ ["AthenaRangedTrait"]=("Phalanx Shot","Cast damages foes and can Deflect."),
+ ["AthenaRushTrait"]=("Divine Dash","Dash damages foes and can Deflect."),
+ ["AphroditeWeaponTrait"]=("Heartbreak Strike","Attack deals more damage and inflicts Weak."),
+ ["AphroditeSecondaryTrait"]=("Heartbreak Flourish","Special deals more damage and inflicts Weak."),
+ ["AphroditeRangedTrait"]=("Crush Shot","Short-range Cast inflicts Weak."),
+ ["AphroditeRushTrait"]=("Passion Dash","Dash damages foes and inflicts Weak."),
+ ["ArtemisWeaponTrait"]=("Deadly Strike","Attack can deal Critical damage."),
+ ["ArtemisSecondaryTrait"]=("Deadly Flourish","Special can deal Critical damage."),
+ ["ArtemisRangedTrait"]=("True Shot","Cast seeks foes and can deal Critical damage."),
+ ["ArtemisRushTrait"]=("Hunter Dash","Dash-Strike deals more damage."),
+ ["AresWeaponTrait"]=("Curse of Agony","Attack inflicts Doom."),
+ ["AresSecondaryTrait"]=("Curse of Pain","Special inflicts Doom."),
+ ["AresRangedTrait"]=("Slicing Shot","Cast creates a Blade Rift."),
+ ["AresRushTrait"]=("Blade Dash","Dash creates a Blade Rift."),
+ ["DionysusWeaponTrait"]=("Drunken Strike","Attack inflicts Hangover."),
+ ["DionysusSecondaryTrait"]=("Drunken Flourish","Special inflicts Hangover."),
+ ["DionysusRangedTrait"]=("Trippy Shot","Cast creates Festive Fog."),
+ ["DionysusRushTrait"]=("Drunken Dash","Dash inflicts Hangover.")
+ };
+ static string BoonName(string id)=>catalog.TryGetValue(id,out var b)?b.name:id;
+ System.Net.HttpListener? overlay;
+ volatile string overlayJson="{\"active\":false}";
+ void PublishOverlay(bool active){overlayJson=JsonSerializer.Serialize(new{active,seconds=Math.Max(0,(int)Math.Ceiling((deadline-DateTime.UtcNow).TotalSeconds)),total=ballots.Count,choices=options.Select(x=>new{number=x.Key,name=x.Value,description=traits.TryGetValue(x.Key,out var id)&&catalog.TryGetValue(id,out var b)?b.description:"",votes=ballots.Values.Count(v=>v==x.Key)}).ToArray()});}
+ void StartOverlay(){if(overlay!=null)return;var listener=new System.Net.HttpListener();listener.Prefixes.Add("http://127.0.0.1:17843/");try{listener.Start();}catch{listener.Close();throw;}overlay=listener;Log("OBS browser source: http://127.0.0.1:17843/");_=ServeOverlay(listener);}
+ async Task ServeOverlay(System.Net.HttpListener listener){while(listener.IsListening){System.Net.HttpListenerContext c;try{c=await listener.GetContextAsync().ConfigureAwait(false);}catch{break;}try{var path=c.Request.Url?.AbsolutePath;var body=path=="/state"?overlayJson:OverlayHtml;c.Response.ContentType=path=="/state"?"application/json":"text/html; charset=utf-8";c.Response.Headers["Cache-Control"]="no-store";var bytes=System.Text.Encoding.UTF8.GetBytes(body);c.Response.ContentLength64=bytes.Length;await c.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);}catch{}finally{c.Response.Close();}}}
+ const string OverlayHtml="""
+ <!doctype html><html><meta charset="utf-8"><style>
+ *{box-sizing:border-box}body{margin:0;background:transparent;color:#fff;font:20px Segoe UI, sans-serif}main{width:100%;padding:20px;background:#171c27ed;border:2px solid #d5b779;border-radius:14px}header{display:flex;justify-content:space-between;color:#e8c780;font-weight:bold;font-size:26px}article{background:#252d3c;margin:12px 0;padding:12px;border-radius:8px}small{display:block;color:#d4d8e0;margin:6px 0}aside{height:7px;background:#414957;border-radius:6px;overflow:hidden}i{display:block;height:100%;background:#e8c780}footer{color:#d4d8e0;font-size:16px}
+ </style><main hidden id="panel"><header><span>BOON COUNCIL</span><span id="time"></span></header><section id="choices"></section><footer id="total"></footer></main><script>
+ const panel=document.getElementById('panel'),choices=document.getElementById('choices');async function poll(){try{const s=await(await fetch('/state',{cache:'no-store'})).json();panel.hidden=!s.active;if(!s.active)return;document.getElementById('time').textContent=s.seconds+'s';document.getElementById('total').textContent=s.total+' viewers voting';choices.replaceChildren();for(const c of s.choices){const a=document.createElement('article'),h=document.createElement('strong'),d=document.createElement('small'),bar=document.createElement('aside'),fill=document.createElement('i');const pct=s.total?Math.round(c.votes/s.total*100):0;h.textContent=c.number+'. '+c.name+' — '+pct+'%';d.textContent=c.description+'  |  !vote '+c.number+' · '+c.votes+' votes';fill.style.width=pct+'%';bar.append(fill);a.append(h,d,bar);choices.append(a)}}catch{panel.hidden=true}finally{setTimeout(poll,250)}}poll();
+ </script></html>
+ """;
  void StartVoting(){if(token==null||login==null)throw new Exception("Connect Twitch first");if(chatRun!=null&&!chatRun.IsCancellationRequested)return;chatRun=new();voteTimer.Tick-=TickVote;voteTimer.Tick+=TickVote;Log("Connecting to Twitch chat #"+login);_=VotingChat(token,login,chatRun.Token);}
  void StopVoting(){chatRun?.Cancel();chatJoined=false;CancelVote();}
- void CancelVote(){voteTimer.Stop();voteId=null;ballots.Clear();voteStatus.Text="No active vote";}
+ void CancelVote(){voteTimer.Stop();voteId=null;ballots.Clear();voteStatus.Text="No active vote";PublishOverlay(false);}
  void OpenVote(){if(!chatJoined||!ready||encounterId==null||options.Count==0)return;ballots.Clear();voteId=encounterId;deadline=DateTime.UtcNow.AddSeconds((double)duration.Value);voteTimer.Start();Log("Voting open: "+string.Join(", ",options.Select(x=>"!vote "+x.Key+" = "+x.Value)));RenderVote();}
- void RenderVote(){var seconds=Math.Max(0,(int)Math.Ceiling((deadline-DateTime.UtcNow).TotalSeconds));voteStatus.Text=seconds+"s remaining | "+ballots.Count+" votes"+Environment.NewLine+string.Join(Environment.NewLine,options.Select(x=>x.Key+". "+x.Value+": "+ballots.Values.Count(v=>v==x.Key)+" ("+(ballots.Count==0?0:100*ballots.Values.Count(v=>v==x.Key)/ballots.Count)+"%)"));}
+ void RenderVote(){PublishOverlay(true);var seconds=Math.Max(0,(int)Math.Ceiling((deadline-DateTime.UtcNow).TotalSeconds));voteStatus.Text=seconds+"s remaining | "+ballots.Count+" votes"+Environment.NewLine+string.Join(Environment.NewLine,options.Select(x=>x.Key+". "+x.Value+": "+ballots.Values.Count(v=>v==x.Key)+" ("+(ballots.Count==0?0:100*ballots.Values.Count(v=>v==x.Key)/ballots.Count)+"%)"));}
  void TickVote(object? sender,EventArgs e){if(voteId==null||!ready||voteId!=encounterId){CancelVote();return;}RenderVote();if(DateTime.UtcNow<deadline)return;var id=voteId;if(ballots.Count==0){Log("No votes; choose manually in Hades");CancelVote();return;}var max=options.Keys.Max(n=>ballots.Values.Count(v=>v==n));var tied=options.Keys.Where(n=>ballots.Values.Count(v=>v==n)==max).ToArray();int winner=tied[Random.Shared.Next(tied.Length)];CancelVote();try{WriteWinner(id,winner);Log("Twitch winner: "+winner+" "+options[winner]);}catch(Exception ex){Log("Winner not sent: "+ex.Message);}}
  void WriteWinner(string id,int n){if(!ready||encounterId!=id||!options.ContainsKey(n)||probeDirectory==null||probe==null||probe.HasExited||!Regex.IsMatch(id,@"^[A-Za-z0-9_-]+$"))throw new Exception("No valid active encounter");var file=Path.Combine(probeDirectory,"proxy_stdin.txt");bool replace=false;if(File.Exists(file)){var previous=File.ReadAllText(file).Trim();if(!Regex.IsMatch(previous,@"^return nil, ""BoonCouncilSelect: [A-Za-z0-9_-]+\|(?:[1-9]|10)""$"))throw new Exception("Proxy contains another mod's command; refusing to overwrite");replace=true;Log("Replacing previous Boon Council proxy command");}var tmp=file+"."+Guid.NewGuid().ToString("N")+".tmp";try{File.WriteAllText(tmp,"return nil, \"BoonCouncilSelect: "+id+"|"+n+"\"");File.Move(tmp,file,replace);}finally{if(File.Exists(tmp))File.Delete(tmp);}ready=false;Log("Sent native selection request "+id+" / "+n);}
  async Task VotingChat(string t,string n,CancellationToken ct){try{using var tcp=new TcpClient();await tcp.ConnectAsync("irc.chat.twitch.tv",6697,ct);using var ssl=new SslStream(tcp.GetStream());await ssl.AuthenticateAsClientAsync("irc.chat.twitch.tv");using var r=new StreamReader(ssl);using var w=new StreamWriter(ssl){AutoFlush=true,NewLine="\r\n"};await w.WriteLineAsync("PASS oauth:"+t);await w.WriteLineAsync("NICK "+n);await w.WriteLineAsync("CAP REQ :twitch.tv/tags twitch.tv/commands");await w.WriteLineAsync("JOIN #"+n);while(!ct.IsCancellationRequested){var line=await r.ReadLineAsync(ct);if(line==null)break;if(line.StartsWith("PING")){await w.WriteLineAsync("PONG"+line[4..]);continue;}if(line.Contains(" 366 ")&&!chatJoined){chatJoined=true;Log("Twitch chat joined; voting armed for next boon");}if(line.Contains("Login authentication failed")||line.Contains("Improperly formatted auth"))throw new Exception("Twitch chat authentication failed");var m=Regex.Match(line,@" PRIVMSG #"+Regex.Escape(n)+@" :!vote ([1-9]|10)\s*$",RegexOptions.IgnoreCase);var u=Regex.Match(line,@"(?:^@|;)user-id=(\d+)(?:;| )");if(m.Success&&u.Success&&voteId!=null&&ready&&DateTime.UtcNow<deadline&&options.ContainsKey(int.Parse(m.Groups[1].Value))){ballots[u.Groups[1].Value]=int.Parse(m.Groups[1].Value);RenderVote();Log("Vote received: "+m.Groups[1].Value);}}}catch(Exception ex)when(!ct.IsCancellationRequested){Log("Twitch chat: "+ex.Message);}catch(OperationCanceledException){}finally{if(chatRun?.Token==ct){chatJoined=false;CancelVote();chatRun.Cancel();Log("Twitch chat disconnected");}}}
